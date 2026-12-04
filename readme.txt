@@ -39,6 +39,13 @@ This section describes how to install the plugin and get it working.
 
 == Changelog ==
 
+= 1.12.1 =
+* Move the registered original, thumbnail, intermediate sizes, and editor backups together.
+* Verify every move before changing the privacy flag; roll back incomplete moves and do not overwrite existing files.
+* Block a deletion or privacy change if another attachment still uses the same stored file.
+* Report a failed attachment move in the attachment editor and return the outcome from the programmatic API.
+* Serve registered responsive sizes of scaled private images to authorized users.
+
 = 1.12 =
 * Display lock icon in red.
 

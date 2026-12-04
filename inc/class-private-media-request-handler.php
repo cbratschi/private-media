@@ -41,7 +41,7 @@ class Private_Media_Request_Handler {
 			//authorized
 
 			// 1) check file exists
-			$file = Private_Media_Attachment_Manager::get_data_dir() . str_replace( '..', '', $file );
+			$file = Private_Media_Attachment_Manager::get_data_dir() . $file;
 
 			if ( ! $wp_filesystem->is_file( $file ) ) {
 				//file not found
@@ -114,10 +114,10 @@ class Private_Media_Request_Handler {
 	/**
 	 * Check if access is granted.
 	 *
-	 * @param $user user to verify or null for current user
+	 * @param WP_User|null $user User to verify, or null for the current user.
 	 * @return boolean|int boolean value or 404 if unknown file
 	 */
-	public function is_authorized(int $attachment_id, WP_User $user = null) {
+	public function is_authorized(int $attachment_id, ?WP_User $user = null) {
 		if ( ! $attachment_id ) {
 			return false;
 		}
@@ -204,37 +204,136 @@ class Private_Media_Request_Handler {
 		//error_log(urldecode($wp->query_vars['file']));
 
 		//Note: urldecode() needed to convert %xy values appearing sometimes in Apache redirect URL (e.g. %c2%ad which is as a single character in the database's string)
-		return urldecode($wp->query_vars['file']);
+		$file = $wp->query_vars['file'] ?? '';
+
+		return is_string( $file ) ? urldecode( $file ) : '';
 	}
 
 	/**
-	 * Get attachment ID from file name.
+	 * Resolve the exact private attachment that owns a file.
+	 *
+	 * @param string $file Upload-relative file path.
+	 * @return int Attachment ID, or zero if ownership is unknown or ambiguous.
 	 */
 	protected function file_url_to_attachment_id( $file ) {
 		global $wpdb;
 
 		//see https://developer.wordpress.org/reference/functions/attachment_url_to_postid/
-
-		//remove resized image (e.g. -212x300)
-		$file2 = preg_replace( '#\-[0-9]+x[0-9]+#', '', $file );
-
-		//PDF preview images
-		$file2 = str_replace( '-pdf.jpg', '.pdf', $file2 );
-		$file2 = str_replace( '-pdf-1.jpg', '.pdf', $file2 ); //Note: seen once (TODO check if RegEx needed)
-
-		//find attachment
-		$query = $wpdb->prepare( "SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = '_wp_attached_file' AND meta_value = %s;", $file2 );
-
-		//get first result
-		$attachment_id = $wpdb->get_var( $query ); // @codingStandardsIgnoreLine
-
-		//log
-		if (!$attachment_id) {
-			error_log('Unknown pvtmed attachment: ' . $file);
-			error_log($file2);
+		if ( str_contains( $file, '\\' ) || str_contains( $file, "\0" ) || array_intersect( explode( '/', $file ), [ '', '.', '..' ] ) ) {
+			return 0;
 		}
 
-		return (int) $attachment_id;
+		//find attachment
+		$paths          = $this->get_candidate_attachment_paths( $file );
+		$placeholders   = implode( ', ', array_fill( 0, count( $paths ), '%s' ) );
+		$attachment_ids = $wpdb->get_col( $wpdb->prepare(
+			"SELECT DISTINCT p.ID FROM {$wpdb->posts} p
+			INNER JOIN {$wpdb->postmeta} m ON m.post_id = p.ID
+			WHERE p.post_type = 'attachment' AND m.meta_key = '_wp_attached_file'
+			AND m.meta_value IN ($placeholders)",
+			$paths
+		) );
+
+		if ( ! empty( $wpdb->last_error ) ) {
+			error_log( 'Private Media could not verify attachment ownership.' );
+			return 0;
+		}
+
+		if ( ! $attachment_ids ) {
+			return 0;
+		}
+
+		update_meta_cache( 'post', $attachment_ids );
+
+		$attachment_id = 0;
+
+		foreach ( $attachment_ids as $candidate_id ) {
+			if ( ! Private_Media_Attachment_Manager::is_private_attachment( $candidate_id ) ) {
+				continue;
+			}
+
+			$attached = get_post_meta( $candidate_id, '_wp_attached_file', true );
+
+			if ( ! in_array( $attached, $paths, true ) || ! $this->attachment_owns_file( $candidate_id, $attached, $file ) ) {
+				continue;
+			}
+
+			//check ownership across all candidates rather than trusting the first result
+			if ( $attachment_id ) {
+				error_log( 'Private Media found multiple owners for the requested private file.' );
+				return 0;
+			}
+
+			$attachment_id = (int) $candidate_id;
+		}
+
+		return $attachment_id;
+	}
+
+	/**
+	 * Build exact attachment path candidates for native WordPress image variants.
+	 *
+	 * @param string $file Upload-relative file path.
+	 * @return string[] Candidate values of _wp_attached_file.
+	 */
+	protected function get_candidate_attachment_paths( $file ) {
+		$paths            = [ $file ];
+		$extension        = pathinfo( $file, PATHINFO_EXTENSION );
+		$image_extensions = wp_get_ext_types()['image'] ?? [];
+
+		if ( ! in_array( strtolower( $extension ), $image_extensions, true ) ) {
+			return $paths;
+		}
+
+		//remove resized image suffix (e.g. -212x300)
+		$stem = preg_replace( '/-[0-9]+x[0-9]+$/D', '', substr( $file, 0, -strlen( $extension ) - 1 ) );
+
+		//WordPress names intermediate sizes after the original even when it registers a scaled or rotated file
+		foreach ( array_unique( array_merge( [ $extension ], $image_extensions ) ) as $image_extension ) {
+			$paths[] = $stem . '.' . $image_extension;
+			$paths[] = $stem . '-scaled.' . $image_extension;
+			$paths[] = $stem . '-rotated.' . $image_extension;
+		}
+
+		//PDF preview images can have a numeric suffix when WordPress resolves a filename collision
+		if ( preg_match( '/^(.+)-pdf(?:-[0-9]+)?$/D', $stem, $matches ) ) {
+			$paths[] = $matches[1] . '.pdf';
+		}
+
+		return array_values( array_unique( $paths ) );
+	}
+
+	/**
+	 * Confirm that an attachment registers this exact file in the same directory.
+	 *
+	 * @param int    $attachment_id Candidate attachment ID.
+	 * @param string $attached      Upload-relative path of the main attachment.
+	 * @param string $file          Requested upload-relative path.
+	 * @return bool Whether the requested file belongs to the attachment.
+	 */
+	protected function attachment_owns_file( $attachment_id, $attached, $file ) {
+		if ( $attached === $file ) {
+			return true;
+		}
+
+		if ( dirname( $attached ) !== dirname( $file ) ) {
+			return false;
+		}
+
+		$metadata = wp_get_attachment_metadata( $attachment_id, true );
+		$filename = basename( $file );
+
+		if ( $filename === ( $metadata['original_image'] ?? '' ) || $filename === ( $metadata['thumb'] ?? '' ) ) {
+			return true;
+		}
+
+		foreach ( (array) ( $metadata['sizes'] ?? [] ) as $size ) {
+			if ( $filename === ( $size['file'] ?? '' ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**

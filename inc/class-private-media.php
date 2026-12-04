@@ -274,8 +274,10 @@ class Private_Media {
 			unset( $permissions['disable_hotlinks'] );
 		}
 
-		//apply
-		$this->attachment_manager->set_attachment_permissions( $attachment, $permissions );
+		//apply only when the file family and its privacy state can be verified
+		if ( ! $this->attachment_manager->set_attachment_permissions( $attachment, $permissions ) ) {
+			$attachment['errors']['pvtmed_always_private']['errors'][] = __( 'Private Media could not verify the complete attachment move. Check storage before retrying.', 'pvtmed' );
+		}
 
 		return $attachment;
 	}
@@ -531,7 +533,7 @@ class Private_Media {
 	 *
 	 * Note: if Private Media is not active, filter returns $value.
 	 */
-	public function api_is_attachment_authorized($value, int $attachment_id, WP_User $user = null) {
+	public function api_is_attachment_authorized($value, int $attachment_id, ?WP_User $user = null) {
 		//check if public
 		if (!Private_Media_Attachment_Manager::is_private_attachment($attachment_id)) {
 			return true;
@@ -554,6 +556,6 @@ class Private_Media {
 	 * Set an attachment private or public.
 	 */
 	public function api_set_permissions($attachment_id, $permissions = null) {
-		$this->attachment_manager->set_attachment_permissions( $attachment_id, $permissions );
+		return $this->attachment_manager->set_attachment_permissions( $attachment_id, $permissions );
 	}
 }

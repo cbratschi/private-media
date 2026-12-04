@@ -45,6 +45,7 @@ class Private_Media_Attachment_Manager {
 	public function __construct( $init_hooks = false ) {
 
 		if ( $init_hooks ) {
+			add_filter( 'pre_delete_attachment', [ $this, 'prevent_shared_attachment_deletion' ], 10, 2 );
 			add_action( 'delete_attachment', [ $this, 'delete_attachment' ], -10, 1 );
 
 			add_filter( 'add_post_metadata', [ $this, 'add_post_metadata' ], 10, 5 );
@@ -279,6 +280,77 @@ class Private_Media_Attachment_Manager {
 	}
 
 	/**
+	 * Prevent WordPress from deleting bytes referenced by another attachment.
+	 *
+	 * @param WP_Post|false|null $delete Prior deletion decision.
+	 * @param WP_Post            $post   Attachment being deleted.
+	 * @return WP_Post|false|null Whether WordPress should continue the deletion.
+	 */
+	public function prevent_shared_attachment_deletion( $delete, $post ) {
+		if ( null !== $delete || empty( $post->ID ) ) {
+			return $delete;
+		}
+
+		if ( $this->has_shared_attachment_file( $post->ID ) ) {
+			error_log( 'Private Media kept attachment ' . absint( $post->ID ) . ' because another attachment uses the same file.' );
+			return false;
+		}
+
+		return null;
+	}
+
+	/**
+	 * Check for another attachment using the exact file in the same storage.
+	 *
+	 * @param int $attachment_id Attachment ID.
+	 * @return bool Whether another record references the effective storage path.
+	 */
+	protected function has_shared_attachment_file( $attachment_id ) {
+		global $wpdb;
+
+		$public_dir  = self::get_public_upload_directory();
+		$private_dir = self::get_data_dir();
+		$stored_file = get_attached_file( $attachment_id, true );
+		$active_file = get_attached_file( $attachment_id );
+
+		if ( ! is_string( $stored_file ) || ! is_string( $active_file ) || '' === $active_file ) {
+			return false;
+		}
+
+		if ( str_starts_with( $stored_file, $public_dir ) ) {
+			$relative = substr( $stored_file, strlen( $public_dir ) );
+		} elseif ( str_starts_with( $stored_file, $private_dir ) ) {
+			$relative = substr( $stored_file, strlen( $private_dir ) );
+		} else {
+			return false;
+		}
+
+		$attachment_ids = $wpdb->get_col( $wpdb->prepare(
+			"SELECT DISTINCT p.ID FROM {$wpdb->posts} p
+			INNER JOIN {$wpdb->postmeta} m ON m.post_id = p.ID
+			WHERE p.post_type = 'attachment' AND p.ID <> %d
+			AND m.meta_key = '_wp_attached_file' AND m.meta_value IN ( %s, %s, %s )",
+			$attachment_id,
+			$relative,
+			$public_dir . $relative,
+			$private_dir . $relative
+		) );
+
+		if ( ! empty( $wpdb->last_error ) ) {
+			error_log( 'Private Media could not verify shared attachment references.' );
+			return true;
+		}
+
+		foreach ( $attachment_ids as $other_id ) {
+			if ( get_attached_file( (int) $other_id ) === $active_file ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
 	 * Delete an attachment.
 	 */
 	public function delete_attachment( $attachment_id ) {
@@ -426,74 +498,239 @@ class Private_Media_Attachment_Manager {
 	}
 
 	/**
-	 * Move a file from public to private folder or vice versa.
+	 * Move an attachment and its complete registered file family.
+	 *
+	 * @param int    $attachment_id Attachment ID.
+	 * @param string $operation     Destination visibility.
+	 * @param bool   $update_meta   Whether to change the privacy flag and settings.
+	 * @param array  $permissions   Requested private attachment settings.
+	 * @return bool Whether the complete move and its state were verified.
 	 */
-	protected function move_media( $attachment_id, $operation, $update_meta = true ) {
+	protected function move_media( $attachment_id, $operation, $update_meta = true, array $permissions = [] ) {
 		global $wp_filesystem;
 
-		$public_dir     = self::get_public_upload_directory();
-		$private_dir    = self::get_data_dir();
-		$file_path      = get_attached_file( $attachment_id, true );
-		$path_fragments = explode( '/', $file_path );
+		$public_dir  = self::get_public_upload_directory();
+		$private_dir = self::get_data_dir();
+		$file_path   = get_attached_file( $attachment_id, true );
 
-		array_pop( $path_fragments );
+		if ( ! $wp_filesystem || ! is_string( $file_path ) || ! in_array( $operation, [ 'public', 'private' ], true ) ) {
+			return false;
+		}
 
-		$file_basepath       = trailingslashit( implode( '/', $path_fragments ) );
-		$destination_basedir = ( 'public' === $operation ) ? $public_dir : $private_dir;
-		$source_basedir      = ( 'public' === $operation ) ? $private_dir : $public_dir;
-		$subdir              = trailingslashit( str_replace( $destination_basedir, '', str_replace( $source_basedir, '', $file_basepath ) ) );
-		$attachment_meta     = wp_get_attachment_metadata( $attachment_id, true );
+		if ( $update_meta && $this->has_shared_attachment_file( $attachment_id ) ) {
+			return false;
+		}
 
-		//collect all files
-		$files = [ str_replace( $destination_basedir, $source_basedir, $file_path ) ];
+		$previous_permissions = self::get_attachment_permissions( $attachment_id );
 
-		//add all size
-		if ( isset( $attachment_meta['sizes'] ) && ! empty( $attachment_meta['sizes'] ) ) {
-			foreach ( $attachment_meta['sizes'] as $size_info ) {
-				$files[] = $source_basedir . $subdir . $size_info['file'];
+		if ( $update_meta && ! empty( $previous_permissions ) && ! is_array( $previous_permissions ) ) {
+			return false;
+		}
+
+		$previous_permissions = is_array( $previous_permissions ) ? $previous_permissions : [];
+
+		if ( str_starts_with( $file_path, $public_dir ) ) {
+			$relative = substr( $file_path, strlen( $public_dir ) );
+		} elseif ( str_starts_with( $file_path, $private_dir ) ) {
+			$relative = substr( $file_path, strlen( $private_dir ) );
+		} else {
+			return false;
+		}
+
+		foreach ( explode( '/', $relative ) as $segment ) {
+			if ( in_array( $segment, [ '', '.', '..' ], true ) || str_contains( $segment, '\\' ) ) {
+				return false;
 			}
 		}
 
-		//create directories
-		if ( ! empty( $subdir ) ) {
-			//main folder
-			//see maybe_setup_directories()
-			/*
-			if ( ! $wp_filesystem->is_dir( $private_dir ) ) {
-				$wp_filesystem->mkdir( $private_dir );
+		$destination_basedir = 'public' === $operation ? $public_dir : $private_dir;
+		$source_basedir      = 'public' === $operation ? $private_dir : $public_dir;
+		$subdir              = dirname( $relative );
+		$subdir              = '.' === $subdir ? '' : trailingslashit( $subdir );
+		$attachment_meta     = wp_get_attachment_metadata( $attachment_id, true );
+		$backups             = get_post_meta( $attachment_id, '_wp_attachment_backup_sizes', true );
+		$sizes               = $attachment_meta['sizes'] ?? [];
+
+		if ( ! is_array( $sizes ) ) {
+			return false;
+		}
+
+		//collect the original, intermediate sizes and editor backups as one file family
+		$files = [ basename( $relative ) ];
+
+		foreach ( [ 'thumb', 'original_image' ] as $key ) {
+			if ( ! empty( $attachment_meta[ $key ] ) ) {
+				$files[] = $attachment_meta[ $key ];
 			}
-			*/
+		}
 
-			//subdir
-			$path_fragments = explode( '/', untrailingslashit( $subdir ) );
-			$partial_path   = $destination_basedir;
+		foreach ( [ $sizes, is_array( $backups ) ? $backups : [] ] as $registered_sizes ) {
+			foreach ( $registered_sizes as $size ) {
+				$files[] = $size['file'] ?? '';
+			}
+		}
 
-			foreach ( $path_fragments as $fragment ) {
-				if ( ! $wp_filesystem->is_dir( $partial_path . $fragment ) ) {
-					$wp_filesystem->mkdir( $partial_path . $fragment );
+		$moves = [];
+
+		foreach ( $files as $file ) {
+			if ( ! is_string( $file ) || '' === $file || in_array( $file, [ '.', '..' ], true ) ||
+				basename( $file ) !== $file || str_contains( $file, '\\' ) ) {
+				return false;
+			}
+
+			$source      = $source_basedir . $subdir . $file;
+			$destination = $destination_basedir . $subdir . $file;
+
+			//activation may find a file already in protected storage
+			if ( ! $update_meta && 'private' === $operation && ! $wp_filesystem->exists( $source ) && $wp_filesystem->is_file( $destination ) ) {
+				continue;
+			}
+
+			//missing sources and collisions must not alter files or attachment metadata
+			if ( ! $wp_filesystem->is_file( $source ) || $wp_filesystem->exists( $destination ) ) {
+				return false;
+			}
+
+			$moves[ $source ] = $destination;
+		}
+
+		//create the destination path using the configured WordPress filesystem
+		//main folder
+		//see maybe_setup_directories()
+		/*
+		if ( ! $wp_filesystem->is_dir( $private_dir ) ) {
+			$wp_filesystem->mkdir( $private_dir );
+		}
+		*/
+		$partial_path = $destination_basedir;
+
+		foreach ( explode( '/', untrailingslashit( $subdir ) ) as $fragment ) {
+			if ( '' === $fragment ) {
+				continue;
+			}
+
+			$partial_path .= $fragment;
+
+			if ( ! $wp_filesystem->is_dir( $partial_path ) && ! $wp_filesystem->mkdir( $partial_path ) ) {
+				return false;
+			}
+
+			$partial_path = trailingslashit( $partial_path );
+		}
+
+		$moved = [];
+
+		foreach ( $moves as $source => $destination ) {
+			$success = $wp_filesystem->move( $source, $destination, false );
+
+			if ( ! $wp_filesystem->exists( $source ) && $wp_filesystem->is_file( $destination ) ) {
+				$moved[ $source ] = $destination;
+			} else {
+				//a successful copy with the original still present is not a move
+				if ( $success && $wp_filesystem->is_file( $source ) && $wp_filesystem->is_file( $destination ) &&
+					! $wp_filesystem->delete( $destination, false, 'f' ) ) {
+					error_log( 'Private Media could not roll back an incomplete copy.' );
 				}
 
-				$partial_path = trailingslashit( $partial_path . $fragment );
+				$success = false;
+			}
+
+			if ( ! $success ) {
+				$this->restore_moved_media_files( $moved );
+				return false;
 			}
 		}
 
-		//move file
-		foreach ( $files as $file ) {
-			$source      = $file;
-			$destination = str_replace( $source_basedir, $destination_basedir, $file );
+		//WordPress stores the same upload-relative path for both storage roots
+		$stored_path = $public_dir . $relative;
+		$old_path    = get_post_meta( $attachment_id, '_wp_attached_file', true );
 
-			if ( $wp_filesystem->is_file( $source ) ) {
-				$wp_filesystem->move( $source, $destination, true );
+		if ( $file_path !== $stored_path ) {
+			update_attached_file( $attachment_id, $stored_path );
+
+			if ( get_attached_file( $attachment_id, true ) !== $stored_path ) {
+				$this->restore_attachment_path( $attachment_id, $old_path );
+				$this->restore_moved_media_files( $moved );
+				return false;
 			}
 		}
-
-		//update post meta value
-		update_attached_file( $attachment_id, str_replace( $destination_basedir, $source_basedir, $file_path ) );
 
 		if ( $update_meta ) {
-			//set the private post meta flag (Note: boolean is stored as '1'/'' for true/false)
-			update_post_meta( $attachment_id, self::POST_META_PRIVATE, ( 'private' === $operation ) );
+			$settings_saved = $this->write_attachment_permissions( $attachment_id, $permissions );
+			$private        = 'private' === $operation;
+
+			if ( $settings_saved ) {
+				//set the private post meta flag (Note: boolean is stored as '1'/'' for true/false)
+				update_post_meta( $attachment_id, self::POST_META_PRIVATE, $private );
+			}
+
+			if ( ! $settings_saved || self::is_private_attachment( $attachment_id ) !== $private ) {
+				if ( ! $this->write_attachment_permissions( $attachment_id, $previous_permissions ) ) {
+					error_log( 'Private Media could not restore attachment permissions after a failed move.' );
+				}
+
+				if ( $file_path !== $stored_path ) {
+					$this->restore_attachment_path( $attachment_id, $old_path );
+				}
+
+				$this->restore_moved_media_files( $moved );
+
+				return false;
+			}
 		}
+
+		return true;
+	}
+
+	/**
+	 * Restore the original attached-file metadata after an incomplete move.
+	 *
+	 * @param int    $attachment_id Attachment ID.
+	 * @param string $path          Previously stored attached-file metadata.
+	 * @return void
+	 */
+	protected function restore_attachment_path( $attachment_id, $path ) {
+		update_post_meta( $attachment_id, '_wp_attached_file', $path );
+
+		if ( get_post_meta( $attachment_id, '_wp_attached_file', true ) !== $path ) {
+			error_log( 'Private Media could not restore the original attachment path after a failed move.' );
+		}
+	}
+
+	/**
+	 * Restore files that were moved before an attachment-family failure.
+	 *
+	 * @param array $moved Prior source paths mapped to their destinations.
+	 * @return void
+	 */
+	protected function restore_moved_media_files( array $moved ) {
+		global $wp_filesystem;
+
+		foreach ( array_reverse( $moved, true ) as $source => $destination ) {
+			if ( ! $wp_filesystem->move( $destination, $source, false ) || ! $wp_filesystem->is_file( $source ) ||
+				$wp_filesystem->exists( $destination ) ) {
+				error_log( 'Private Media could not roll back a file move. Check the attachment storage before retrying.' );
+			}
+		}
+	}
+
+	/**
+	 * Save protection settings and verify the stored value.
+	 *
+	 * @param int   $attachment_id Attachment ID.
+	 * @param array $permissions   Requested permissions; empty removes settings.
+	 * @return bool Whether the settings match the requested value.
+	 */
+	protected function write_attachment_permissions( $attachment_id, array $permissions ) {
+		if ( $permissions ) {
+			update_post_meta( $attachment_id, self::POST_META_SETTINGS, $permissions );
+		} else {
+			delete_post_meta( $attachment_id, self::POST_META_SETTINGS );
+		}
+
+		$saved = self::get_attachment_permissions( $attachment_id );
+
+		return ( is_array( $saved ) ? $saved : [] ) === $permissions;
 	}
 
 	/**
@@ -531,20 +768,27 @@ class Private_Media_Attachment_Manager {
 					update_option( 'pvtmed_deactivate_migrate_audio', true, false );
 				}
 
-				//move the files (sets private flag)
-				$this->move_media( $attachment_id, 'private' );
+				//move the file family before setting its private flag
+				if ( ! $this->move_media( $attachment_id, 'private', true, $permissions ) ) {
+					return false;
+				}
 			} else {
-				//public file (resets private flag)
-				$this->move_media( $attachment_id, 'public' );
+				//move the file family before clearing its private flag
+				if ( ! $this->move_media( $attachment_id, 'public' ) ) {
+					return false;
+				}
 			}
-		}
-
-		//update permissions
-		if ( $private ) {
-			update_post_meta( $attachment_id, self::POST_META_SETTINGS, $permissions );
 		} else {
-			//remove
-			delete_post_meta( $attachment_id, self::POST_META_SETTINGS );
+			//update permissions without moving the attachment
+			$requested_permissions = $private ? $permissions : [];
+			$saved_permissions      = self::get_attachment_permissions( $attachment_id );
+			$saved_permissions      = is_array( $saved_permissions ) ? $saved_permissions : [];
+
+			if ( $requested_permissions !== $saved_permissions && $this->has_shared_attachment_file( $attachment_id ) ) {
+				return false;
+			}
+
+			return $this->write_attachment_permissions( $attachment_id, $requested_permissions );
 		}
 
 		return true;
