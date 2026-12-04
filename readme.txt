@@ -37,6 +37,18 @@ This section describes how to install the plugin and get it working.
 2. Activate the plugin through the 'Plugins' screen in WordPress
 3. Edit Media Privacy Settings on media items in the Media Library
 
+== Storage audit ==
+
+Run `wp private-media scan-storage` with the plugin active on a single-site WordPress installation. Add `--format=json` for a machine-readable report. The scan checks the current attachment, original, thumbnails, intermediate sizes, and editor backups listed by WordPress. It does not move or delete files or change attachment metadata. Files with no registered attachment are outside its scope.
+
+* `stranded_public`: A private attachment file remains only in public storage. Review these first for possible exposure.
+* `stranded_private`: A public attachment file remains only in private storage.
+* `duplicate_identical` or `duplicate_conflict`: Both locations have a file. The scan compares their SHA-256 checksums. Do not overwrite conflicting copies.
+* `missing_both`: Neither storage location has the registered file. Check backups or regenerate the derivative if possible.
+* `unverified_path` or `invalid_metadata`: Storage or ownership could not be verified. Investigate before repairing.
+
+When another attachment registers the same path, the report lists its ID. A finding is not authorization to move, overwrite, or remove a file. Verify all affected attachments before repairing it.
+
 == Changelog ==
 
 = 1.12.1 =

@@ -537,49 +537,23 @@ class Private_Media_Attachment_Manager {
 			return false;
 		}
 
-		foreach ( explode( '/', $relative ) as $segment ) {
-			if ( in_array( $segment, [ '', '.', '..' ], true ) || str_contains( $segment, '\\' ) ) {
-				return false;
-			}
-		}
-
 		$destination_basedir = 'public' === $operation ? $public_dir : $private_dir;
 		$source_basedir      = 'public' === $operation ? $private_dir : $public_dir;
 		$subdir              = dirname( $relative );
 		$subdir              = '.' === $subdir ? '' : trailingslashit( $subdir );
 		$attachment_meta     = wp_get_attachment_metadata( $attachment_id, true );
 		$backups             = get_post_meta( $attachment_id, '_wp_attachment_backup_sizes', true );
-		$sizes               = $attachment_meta['sizes'] ?? [];
+		$files               = self::get_registered_file_family( $relative, $attachment_meta, $backups );
 
-		if ( ! is_array( $sizes ) ) {
+		if ( null === $files ) {
 			return false;
-		}
-
-		//collect the original, intermediate sizes and editor backups as one file family
-		$files = [ basename( $relative ) ];
-
-		foreach ( [ 'thumb', 'original_image' ] as $key ) {
-			if ( ! empty( $attachment_meta[ $key ] ) ) {
-				$files[] = $attachment_meta[ $key ];
-			}
-		}
-
-		foreach ( [ $sizes, is_array( $backups ) ? $backups : [] ] as $registered_sizes ) {
-			foreach ( $registered_sizes as $size ) {
-				$files[] = $size['file'] ?? '';
-			}
 		}
 
 		$moves = [];
 
 		foreach ( $files as $file ) {
-			if ( ! is_string( $file ) || '' === $file || in_array( $file, [ '.', '..' ], true ) ||
-				basename( $file ) !== $file || str_contains( $file, '\\' ) ) {
-				return false;
-			}
-
-			$source      = $source_basedir . $subdir . $file;
-			$destination = $destination_basedir . $subdir . $file;
+			$source      = $source_basedir . $file;
+			$destination = $destination_basedir . $file;
 
 			//activation may find a file already in protected storage
 			if ( ! $update_meta && 'private' === $operation && ! $wp_filesystem->exists( $source ) && $wp_filesystem->is_file( $destination ) ) {
@@ -680,6 +654,61 @@ class Private_Media_Attachment_Manager {
 		}
 
 		return true;
+	}
+
+	/**
+	 * List the registered files that belong to one attachment.
+	 *
+	 * @param string      $relative        Upload-relative path of the attached file.
+	 * @param array|false $attachment_meta WordPress attachment metadata.
+	 * @param mixed       $backups         Stored image editor backup metadata.
+	 * @return string[]|null Upload-relative file paths, or null for invalid paths or metadata.
+	 */
+	public static function get_registered_file_family( $relative, $attachment_meta, $backups ) {
+		if ( str_contains( $relative, '\\' ) || preg_match( '/[\x00-\x1F\x7F]/', $relative ) ||
+			array_intersect( explode( '/', $relative ), [ '', '.', '..' ] ) ) {
+			return null;
+		}
+
+		$sizes = $attachment_meta['sizes'] ?? [];
+
+		if ( ! is_array( $sizes ) ) {
+			return null;
+		}
+
+		//collect the original, intermediate sizes and editor backups as one file family
+		$files = [ basename( $relative ) ];
+
+		foreach ( [ 'thumb', 'original_image' ] as $key ) {
+			if ( ! empty( $attachment_meta[ $key ] ) ) {
+				$files[] = $attachment_meta[ $key ];
+			}
+		}
+
+		foreach ( [ $sizes, is_array( $backups ) ? $backups : [] ] as $registered_sizes ) {
+			foreach ( $registered_sizes as $size ) {
+				if ( ! is_array( $size ) ) {
+					return null;
+				}
+
+				$files[] = $size['file'] ?? '';
+			}
+		}
+
+		$directory = dirname( $relative );
+		$prefix    = '.' === $directory ? '' : trailingslashit( $directory );
+		$family    = [];
+
+		foreach ( $files as $file ) {
+			if ( ! is_string( $file ) || '' === $file || in_array( $file, [ '.', '..' ], true ) ||
+				basename( $file ) !== $file || str_contains( $file, '\\' ) || preg_match( '/[\x00-\x1F\x7F]/', $file ) ) {
+				return null;
+			}
+
+			$family[] = $prefix . $file;
+		}
+
+		return array_values( array_unique( $family ) );
 	}
 
 	/**

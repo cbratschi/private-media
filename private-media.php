@@ -46,6 +46,12 @@ function pvtmed_run() {
 
 add_action( 'plugins_loaded', 'pvtmed_run', 10, 0 );
 
+if ( defined( 'WP_CLI' ) && WP_CLI ) {
+	require_once PVTMED_PLUGIN_PATH . 'inc/class-private-media-storage-audit.php';
+
+	WP_CLI::add_command( 'private-media scan-storage', new Private_Media_Storage_Audit() );
+}
+
 //run migration scripts
 if ( ! Private_media::is_doing_api_request() ) {
 	require_once plugin_dir_path( __FILE__ ) . 'lib/wp-update-migrate/class-wp-update-migrate.php';
