@@ -38,7 +38,34 @@ This section describes how to install the plugin and get it working.
 2. Activate the plugin through the 'Plugins' screen in WordPress
 3. Edit Media Privacy Settings on media items in the Media Library
 
+## Storage audit ##
+
+With Private Media active on a single-site WordPress installation, run:
+
+```sh
+wp private-media scan-storage
+wp private-media scan-storage --format=json
+```
+
+The scan compares the registered attachment file, original image, thumbnails, intermediate sizes, and editor backups with their expected public or private storage. It does not move or delete files or change attachment metadata. Unregistered files are outside its scope.
+
+* `stranded_public`: A private attachment file is present only in public storage. Review these first for possible exposure.
+* `stranded_private`: A public attachment file is present only in private storage.
+* `duplicate_identical` or `duplicate_conflict`: Both copies exist. The scan compares their SHA-256 checksums. Do not overwrite conflicting copies.
+* `missing_both`: Neither location contains the registered file. Check backups or regenerate a derivative from its verified source.
+* `unverified_path` or `invalid_metadata`: The scan could not verify the path or its metadata. Investigate before repairing it.
+
+The report lists any other attachment IDs that reference a flagged path. Verify those references before moving, overwriting, or removing anything.
+
 ## Changelog ##
+
+### 1.12.1 ###
+
+* Move the complete registered attachment file family. Verify each move and roll back failures before changing privacy settings.
+* Block moves and deletions when another attachment shares the stored file.
+* Report move failures in the attachment editor and return the result through the programmatic API.
+* Restore authorized delivery of registered responsive sizes for scaled private images.
+* Add the read-only storage audit and fix implicit-nullability deprecations on PHP 8.4 and later.
 
 ### 1.12 ###
 
